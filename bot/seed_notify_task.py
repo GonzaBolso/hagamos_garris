@@ -3,6 +3,8 @@ seed_notify_task.py — Monitorea el player count y avisa cuando el servidor
 llega al umbral configurado para seedear.
 """
 import logging
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import discord
 from discord.ext import tasks
@@ -11,6 +13,12 @@ from api import crcon, CRCONError
 from db import guild as db_guild
 
 log = logging.getLogger(__name__)
+
+TZ_UY = ZoneInfo("America/Montevideo")
+
+
+def _already_notified_today(last_ts, now_uy) -> bool:
+    return bool(last_ts) and last_ts.astimezone(TZ_UY).date() == now_uy.date()
 
 
 def setup_seed_notify_task(bot, pool):
@@ -29,6 +37,17 @@ def setup_seed_notify_task(bot, pool):
             if not configs:
                 return
 
+            now_uy = datetime.now(TZ_UY)
+
+            # Solo notificar entre las 06:00 y las 23:59 hora UY
+            if not (6 <= now_uy.hour <= 23):
+                return
+
+            # Una vez por día calendario UY: si todas ya avisaron hoy, no hace falta consultar CRCON
+            pendientes = [r for r in configs if not _already_notified_today(r["seed_last_notified"], now_uy)]
+            if not pendientes:
+                return
+
             try:
                 info = await crcon.get_public_info()
             except Exception as e:
@@ -38,31 +57,15 @@ def setup_seed_notify_task(bot, pool):
             player_count = (info or {}).get("player_count", 0)
             max_players  = (info or {}).get("max_player_count", 100)
 
-            from datetime import datetime, timezone
-            from zoneinfo import ZoneInfo
-            TZ_UY = ZoneInfo("America/Montevideo")
-            now_uy = datetime.now(TZ_UY)
-
-            for row in configs:
+            for row in pendientes:
                 guild_id    = row["guild_id"]
                 threshold   = row["seed_threshold"]
-                last_ts     = row["seed_last_notified"]
                 channel_id  = row["seed_channel_id"]
                 role_id     = row["seed_role_id"]
 
                 # Solo notificar si llegó al umbral
                 if player_count < threshold:
                     continue
-
-                # Solo notificar entre las 5:00 y las 23:59 hora UY
-                if not (6 <= now_uy.hour <= 23):
-                    continue
-
-                # No notificar si ya se mandó hoy (en hora UY), sin importar la hora
-                if last_ts:
-                    last_uy = last_ts.astimezone(TZ_UY)
-                    if last_uy.date() == now_uy.date():
-                        continue
 
                 # Cruzó el umbral — mandar notificación
                 channel = bot.get_channel(channel_id)

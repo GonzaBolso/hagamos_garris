@@ -1,6 +1,10 @@
 """
 server_status_task.py — Actualiza el panel de estado del servidor cada 60s.
 Edita un mensaje fijo en el canal configurado con /hlladmin setchannel canal_status.
+
+get_team_view es pesado para RCON: con el server lleno se pide cada
+TEAM_VIEW_EVERY_N_UPDATES actualizaciones (reusando la última en el medio)
+y con el server vacío no se pide.
 """
 import logging
 
@@ -14,9 +18,12 @@ from services.server import build_server_status_embed, build_team_view_embeds
 log = logging.getLogger(__name__)
 
 UPDATE_INTERVAL_SECONDS = 60
+TEAM_VIEW_EVERY_N_UPDATES = 2  # get_team_view cada 2 min
 
 
 def setup_server_status_task(bot, pool):
+    team_view_state = {"data": None, "updates_since": TEAM_VIEW_EVERY_N_UPDATES}
+
     @tasks.loop(seconds=UPDATE_INTERVAL_SECONDS)
     async def server_status_loop():
         try:
@@ -27,11 +34,25 @@ def setup_server_status_task(bot, pool):
                 return
 
             try:
-                info      = await crcon.get_public_info()
-                team_view = await crcon.get_team_view()
+                info = await crcon.get_public_info()
             except CRCONError as e:
                 log.warning(f"[server_status] CRCON error: {e}")
                 return
+
+            if not (info or {}).get("player_count"):
+                # Server vacío: no hay equipos que mostrar
+                team_view_state["data"] = {}
+                team_view_state["updates_since"] = TEAM_VIEW_EVERY_N_UPDATES
+            elif team_view_state["updates_since"] >= TEAM_VIEW_EVERY_N_UPDATES:
+                try:
+                    team_view_state["data"] = await crcon.get_team_view()
+                    team_view_state["updates_since"] = 1
+                except CRCONError as e:
+                    # Se sigue mostrando la última vista de equipos conocida
+                    log.warning(f"[server_status] get_team_view falló: {e}")
+            else:
+                team_view_state["updates_since"] += 1
+            team_view = team_view_state["data"]
 
             from config import CRCON_URL
             embed = build_server_status_embed(info, {}, [], crcon_url=CRCON_URL)

@@ -132,7 +132,8 @@ Ver también `plantilla_desafios.json` en la raíz del repo como referencia.
 ## Panel de estado del servidor
 
 Se activa con `/hlladmin setchannel canal_status:#canal`.  
-Actualiza automáticamente cada 60 segundos con: mapa actual/próximo, score, votación, jugadores por equipo con commander.
+Actualiza automáticamente cada 60 segundos con: mapa actual/próximo, score, votación, jugadores por equipo con commander.  
+La lista de jugadores por equipo se refresca cada 2 minutos (y no se pide con el server vacío) para no cargar el RCON del servidor.
 
 ---
 
@@ -154,6 +155,8 @@ Manda mensajes automáticos al **canal de eventos** (`canal_eventos`, configurad
 - **MVPs:** unos minutos después del resultado, un mensaje aparte con el mejor jugador de cada categoría (combate, ataque, defensa, apoyo) para cada bando — depende de que CRCON haya terminado de indexar el scoreboard de esa partida; si tarda demasiado o la partida tuvo muy poca actividad (nadie con equipo determinado), se omite sin trabar el resto.
 
 Solo reacciona a eventos del **servidor público** (server 1) — el de entrenamiento (server 2) se ignora acá y también en los mensajes automáticos in-game (`/hlladmin mensajes`).
+
+En los mensajes automáticos in-game en modo `evento`, el mensaje de fin de partida sale **2 minutos después** del MATCH ENDED, para no cargar el RCON mientras CRCON graba las stats. Todos los mensajes in-game se envían espaciados (0,3 s entre jugadores).
 
 Se puede desactivar por servidor de Discord sin tocar código ni reiniciar el bot:
 

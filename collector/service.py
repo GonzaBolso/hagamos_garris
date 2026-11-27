@@ -308,42 +308,73 @@ async def process_maps(pool: asyncpg.Pool, session: aiohttp.ClientSession,
                 log.warning(f"  get_map_scoreboard({match_id}) sin 'start' válido, reintentando en el próximo ciclo")
                 continue
 
-            await db.insert_match(conn, match_id, map_name, match_start,
-                                   match_end, allied_score, axis_score)
+            active_players = [
+                p for p in players
+                if p.get("player_id") and int(p.get("time_seconds") or 0) > 0
+            ]
+            if not active_players and not _is_settled(match_end):
+                # Recién terminada: CRCON puede no haber grabado los jugadores todavía.
+                # Si se guardara ahora quedaría vacía para siempre (match_exists).
+                log.info(f"  Partida {match_id} sin jugadores todavía, reintentando en el próximo ciclo")
+                continue
 
-            # Lookup nombre->steam_id para convertir most_killed/death_by a IDs
-            name_to_id = {
-                p2.get("player", ""): p2.get("player_id", "")
-                for p2 in players
-                if p2.get("player_id") and p2.get("player")
-            }
+            try:
+                await _save_match(conn, match_id, map_name, match_start, match_end,
+                                  allied_score, axis_score, players, active_players)
+            except Exception as e:
+                # La transacción se revirtió: la partida no queda a medias y se
+                # reintenta en el próximo ciclo. Se sigue con las demás.
+                log.error(f"  Error guardando partida {match_id}: {type(e).__name__}: {e}")
+                continue
 
-            for p in players:
-                steam_id = p.get("player_id", "")
-                if not steam_id or int(p.get("time_seconds") or 0) <= 0:
-                    continue
-
-                most_killed_ids = {
-                    name_to_id[name]: count
-                    for name, count in (p.get("most_killed") or {}).items()
-                    if name in name_to_id
-                }
-                death_by_ids = {
-                    name_to_id[name]: count
-                    for name, count in (p.get("death_by") or {}).items()
-                    if name in name_to_id
-                }
-
-                await db.insert_player_stats(conn, match_id, steam_id, p,
-                                              most_killed_ids, death_by_ids)
-                await db.upsert_player(conn, steam_id, p.get("player", ""), match_start)
-
-            player_count = len([p for p in players if int(p.get("time_seconds") or 0) > 0])
-            log.info(f"  Nueva: [{match_id}] {map_name} — {player_count} jugadores")
+            log.info(f"  Nueva: [{match_id}] {map_name} — {len(active_players)} jugadores")
             new_count += 1
             await asyncio.sleep(0.3)
 
     return new_count
+
+
+# Pasado este tiempo desde el fin, una partida sin jugadores se guarda igual
+# (CRCON ya la procesó y realmente no tuvo actividad) para no pedirla para siempre.
+SETTLED_AFTER = timedelta(hours=1)
+
+
+def _is_settled(match_end) -> bool:
+    return match_end is not None and datetime.now(timezone.utc) - match_end > SETTLED_AFTER
+
+
+async def _save_match(conn: asyncpg.Connection, match_id: str, map_name: str,
+                      match_start, match_end, allied_score, axis_score,
+                      players: list, active_players: list) -> None:
+    """Guarda la partida y sus jugadores en una sola transacción: todo o nada."""
+    # Lookup nombre->steam_id para convertir most_killed/death_by a IDs
+    name_to_id = {
+        p2.get("player", ""): p2.get("player_id", "")
+        for p2 in players
+        if p2.get("player_id") and p2.get("player")
+    }
+
+    async with conn.transaction():
+        await db.insert_match(conn, match_id, map_name, match_start,
+                              match_end, allied_score, axis_score)
+
+        for p in active_players:
+            steam_id = p.get("player_id", "")
+
+            most_killed_ids = {
+                name_to_id[name]: count
+                for name, count in (p.get("most_killed") or {}).items()
+                if name in name_to_id
+            }
+            death_by_ids = {
+                name_to_id[name]: count
+                for name, count in (p.get("death_by") or {}).items()
+                if name in name_to_id
+            }
+
+            await db.insert_player_stats(conn, match_id, steam_id, p,
+                                         most_killed_ids, death_by_ids)
+            await db.upsert_player(conn, steam_id, p.get("player", ""), match_start)
 
 
 async def update_challenges_progress(pool: asyncpg.Pool,

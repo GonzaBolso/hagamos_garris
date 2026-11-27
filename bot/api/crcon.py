@@ -1,6 +1,8 @@
-"""api/crcon.py — Cliente HTTP para CRCON, solo lectura."""
+"""api/crcon.py — Cliente HTTP para CRCON."""
 import asyncio
+import json
 import logging
+import time
 import aiohttp
 import config
 
@@ -8,6 +10,17 @@ log = logging.getLogger(__name__)
 
 MAX_RETRIES = 3
 RETRY_DELAY = 1.0  # segundos, se duplica en cada intento
+
+# Endpoints que CRCON resuelve con varios comandos RCON contra el server de HLL.
+# Varias tasks los piden por separado; se comparte una respuesta reciente para
+# no sumar conexiones a un server que ya las corta (ver info_local/investigacion_stats.md).
+CACHE_TTL_SECONDS = {
+    "get_public_info":     30,
+    "get_historical_logs": 20,
+}
+
+# Pausa mínima entre message_player: evita ráfagas de ~100 comandos RCON seguidos.
+MESSAGE_MIN_INTERVAL_SECONDS = 0.3
 
 
 class CRCONError(Exception):
@@ -17,6 +30,10 @@ class CRCONError(Exception):
 class CRCONClient:
     def __init__(self):
         self._session: aiohttp.ClientSession | None = None
+        self._cache: dict = {}  # clave -> (expira_monotonic, resultado)
+        self._cache_locks: dict = {}
+        self._message_lock = asyncio.Lock()
+        self._last_message_at = 0.0
 
     async def start(self):
         log.info(f"CRCON URL: {config.CRCON_URL}")
@@ -35,33 +52,68 @@ class CRCONClient:
         if self._session:
             await self._session.close()
 
-    async def _request(self, method: str, endpoint: str, **kwargs):
+    async def _request(self, method: str, endpoint: str, retries: int = MAX_RETRIES, **kwargs):
         url = f"{config.CRCON_URL}/api/{endpoint}"
         last_error = None
 
-        for attempt in range(1, MAX_RETRIES + 1):
+        for attempt in range(1, retries + 1):
             try:
                 async with self._session.request(method, url, **kwargs) as resp:
-                    data = await resp.json(content_type=None)
+                    text = await resp.text()
+                    try:
+                        data = json.loads(text)
+                    except ValueError:
+                        # CRCON a veces responde HTML (página de error) o vacío
+                        snippet = " ".join(text.split())[:120] or "(vacía)"
+                        raise CRCONError(
+                            f"{endpoint}: respuesta no JSON (HTTP {resp.status}): {snippet}"
+                        ) from None
+                    if not isinstance(data, dict):
+                        raise CRCONError(f"{endpoint}: respuesta inesperada (HTTP {resp.status})")
                     log.debug(f"{method} {url} -> failed={data.get('failed')} error={data.get('error')}")
                     if data.get("failed"):
-                        raise CRCONError(data.get("error", endpoint))
+                        raise CRCONError(data.get("error") or endpoint)
                     return data.get("result")
             except (aiohttp.ClientConnectionError, aiohttp.ServerDisconnectedError,
                     ConnectionResetError, asyncio.TimeoutError) as e:
                 last_error = e
-                log.warning(f"Intento {attempt}/{MAX_RETRIES} falló para {endpoint}: {e}")
-                if attempt < MAX_RETRIES:
+                log.warning(f"Intento {attempt}/{retries} falló para {endpoint}: {e}")
+                if attempt < retries:
                     await asyncio.sleep(RETRY_DELAY * attempt)
                 continue
 
-        raise CRCONError(f"No se pudo conectar a CRCON tras {MAX_RETRIES} intentos: {last_error}")
+        raise CRCONError(f"No se pudo conectar a CRCON tras {retries} intento(s) ({endpoint}): {last_error}")
 
     async def _get(self, endpoint: str, **params):
-        return await self._request("GET", endpoint, params=params or None)
+        ttl = CACHE_TTL_SECONDS.get(endpoint)
+        if not ttl:
+            return await self._request("GET", endpoint, params=params or None)
+        return await self._cached(endpoint, params, ttl,
+                                  lambda: self._request("GET", endpoint, params=params or None))
 
     async def _post(self, endpoint: str, **body):
-        return await self._request("POST", endpoint, json=body or {})
+        ttl = CACHE_TTL_SECONDS.get(endpoint)
+        if ttl:
+            # POST de solo lectura (ej. get_historical_logs): cacheable y reintentable
+            return await self._cached(endpoint, body, ttl,
+                                      lambda: self._request("POST", endpoint, json=body or {}))
+        # POST con efectos (message_player, add_vip): sin reintentos para no duplicar
+        return await self._request("POST", endpoint, retries=1, json=body or {})
+
+    async def _cached(self, endpoint: str, args: dict, ttl: float, fetch):
+        key = endpoint + json.dumps(args or {}, sort_keys=True, default=str)
+        hit = self._cache.get(key)
+        if hit and hit[0] > time.monotonic():
+            return hit[1]
+        lock = self._cache_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            # otra task pudo haberlo traído mientras esperábamos el lock
+            hit = self._cache.get(key)
+            if hit and hit[0] > time.monotonic():
+                return hit[1]
+            result = await fetch()
+            self._cache[key] = (time.monotonic() + ttl, result)
+            return result
 
     # ── Servidor ──────────────────────────────────────────────
     async def get_gamestate(self):
@@ -131,13 +183,22 @@ class CRCONClient:
 
     # ── Mensajes y acciones ───────────────────────────────────
     async def message_player(self, player_id: str, player_name: str, message: str) -> bool:
-        result = await self._post(
-            "message_player",
-            player_id=player_id,
-            player_name=player_name,
-            message=message,
-            reason="",
-        )
+        # Serializa y espacia todos los envíos del bot (mensajes automáticos,
+        # desafíos, cierres) para no mandar ráfagas de comandos RCON.
+        async with self._message_lock:
+            wait = self._last_message_at + MESSAGE_MIN_INTERVAL_SECONDS - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            try:
+                result = await self._post(
+                    "message_player",
+                    player_id=player_id,
+                    player_name=player_name,
+                    message=message,
+                    reason="",
+                )
+            finally:
+                self._last_message_at = time.monotonic()
         return bool(result)
 
     # ── VIP ───────────────────────────────────────────────────

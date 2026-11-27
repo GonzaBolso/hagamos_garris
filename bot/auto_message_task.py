@@ -3,6 +3,8 @@ auto_message_task.py — Manda mensajes automáticos a todos los jugadores conec
 Modo configurable por guild via /hlladmin mensajes subir (campo "modo" del JSON):
   - "evento":    dispara al INICIO y al FINAL de cada partida (MATCH START / MATCH ENDED),
                  detectados via get_historical_logs (filtrado en CRCON, no por ventana de log).
+                 El de MATCH ENDED sale MATCH_ENDED_DELAY_SECONDS después, para no cargar
+                 RCON mientras CRCON graba las stats de la partida.
   - "intervalo": dispara cada N minutos (intervalo_minutos), como el comportamiento original.
 """
 import json
@@ -20,6 +22,11 @@ CHECK_INTERVAL_SECONDS = 30  # cada cuánto se chequea (historial de CRCON y ven
 MATCH_EVENT_ACTIONS = ("MATCH START", "MATCH ENDED")
 PUBLIC_SERVER_NUMBER = "1"  # server 2 es el de entrenamiento, se ignora
 
+# Al terminar la partida CRCON está procesando el MATCH ENDED y grabando las
+# stats; un mensaje a cada jugador en ese momento son ~100 comandos RCON contra
+# un server que ya corta conexiones. Se difiere el envío de MATCH ENDED.
+MATCH_ENDED_DELAY_SECONDS = 120
+
 
 def _active_texts(mensajes) -> list:
     if isinstance(mensajes, str):
@@ -31,6 +38,7 @@ def setup_auto_message_task(bot, pool):
 
     last_seen_id = {action: None for action in MATCH_EVENT_ACTIONS}  # None = todavía sin primear
     last_sent = {}  # guild_id -> datetime del último envío, solo para modo "intervalo"
+    deferred_events = []  # [(enviar_despues_de, action, entry)] para MATCH ENDED
 
     async def _broadcast(texto: str, players: list) -> int:
         enviados = 0
@@ -86,9 +94,20 @@ def setup_auto_message_task(bot, pool):
                     )
                     if nuevos:
                         last_seen_id[action] = max_id
-                        new_events.extend((action, e) for e in nuevos)
+                        if action == "MATCH ENDED":
+                            send_after = datetime.now(timezone.utc) + timedelta(seconds=MATCH_ENDED_DELAY_SECONDS)
+                            deferred_events.extend((send_after, action, e) for e in nuevos)
+                        else:
+                            new_events.extend((action, e) for e in nuevos)
 
             now = datetime.now(timezone.utc)
+
+            # MATCH ENDED diferidos que ya cumplieron la espera
+            due_deferred = [d for d in deferred_events if d[0] <= now]
+            if due_deferred:
+                deferred_events[:] = [d for d in deferred_events if d[0] > now]
+                if event_configs:
+                    new_events.extend((action, e) for _, action, e in due_deferred)
             due_intervalo = []
             for row in intervalo_configs:
                 intervalo = row["intervalo_min"] or 15
