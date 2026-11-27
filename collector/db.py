@@ -367,16 +367,18 @@ async def fetch_challenges_needing_kill_logs(conn: asyncpg.Connection,
 async def fetch_backfill_candidates(conn: asyncpg.Connection) -> list:
     """
     Partidas a reprocesar:
-    - con columnas JSONB vacías (guardadas antes del schema actual), y
+    - guardadas antes del schema actual: TODOS sus jugadores tienen kills_by_type
+      vacío (un jugador solo con {} es normal: terminó con 0 kills), y
     - guardadas en `matches` sin ninguna fila en match_player_stats
       (quedaron así por el insert sin transacción o el mini_collector).
     """
     return await conn.fetch(
         """
         SELECT match_id FROM (
-            SELECT DISTINCT match_id
+            SELECT match_id
             FROM match_player_stats
-            WHERE kills_by_type = '{}'::jsonb OR kills_by_type IS NULL
+            GROUP BY match_id
+            HAVING bool_and(kills_by_type IS NULL OR kills_by_type = '{}'::jsonb)
             UNION
             SELECT m.match_id
             FROM matches m
