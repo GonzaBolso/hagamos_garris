@@ -633,68 +633,88 @@ async def detect_and_notify_events(pool: asyncpg.Pool,
 async def backfill_match_player_stats(pool: asyncpg.Pool,
                                        session: aiohttp.ClientSession) -> None:
     """
-    Repuebla match_player_stats para partidas con columnas JSONB vacías
-    (guardadas antes de que se agregaran esos campos).
-    Se activa con BACKFILL_MATCH_STATS=true.
+    Repuebla match_player_stats para:
+    - partidas con columnas JSONB vacías (guardadas antes de que se agregaran esos campos), y
+    - partidas guardadas en `matches` sin ningún jugador.
+    Va por match_id (no pagina get_scoreboard_maps), así llega a partidas viejas.
+    Cada partida se reemplaza en una transacción: si algo falla, queda como estaba.
+    Se activa con BACKFILL_MATCH_STATS=true; el proceso termina al final.
     """
     log.info("=== BACKFILL de match_player_stats iniciado ===")
 
     async with pool.acquire() as conn:
         candidatas = await db.fetch_backfill_candidates(conn)
 
-    total       = len(candidatas)
+    total        = len(candidatas)
     actualizadas = 0
-    fallidas    = []
+    vacias       = []  # CRCON ya no tiene jugadores para esa partida
+    fallidas     = []  # error de CRCON o de BD
 
-    log.info(f"  {total} partida(s) con scoreboard incompleto, reprocesando...")
+    log.info(f"  {total} partida(s) a reprocesar (sin jugadores o con scoreboard incompleto)...")
 
-    for row in candidatas:
+    for i, row in enumerate(candidatas, start=1):
         match_id = row["match_id"]
         try:
             detail  = await crcon.fetch_map_scoreboard(session, int(match_id))
-            players = detail.get("player_stats") or []
+            players = (detail or {}).get("player_stats") or []
         except Exception as e:
             log.warning(f"  No se pudo obtener get_map_scoreboard({match_id}): {e}")
             fallidas.append(match_id)
             await asyncio.sleep(0.3)
             continue
 
-        if not players:
-            log.warning(f"  get_map_scoreboard({match_id}) devolvió vacío.")
-            fallidas.append(match_id)
+        active_players = [
+            p for p in players
+            if p.get("player_id") and int(p.get("time_seconds") or 0) > 0
+        ]
+        if not active_players:
+            # No se toca lo que hay en la BD: no hay nada mejor para poner
+            vacias.append(match_id)
             await asyncio.sleep(0.3)
             continue
 
+        match_start = parse_dt((detail or {}).get("start"))
         name_to_id = {
             p2.get("player", ""): p2.get("player_id", "")
             for p2 in players
             if p2.get("player_id") and p2.get("player")
         }
 
-        async with pool.acquire() as conn:
-            await conn.execute("DELETE FROM match_player_stats WHERE match_id = $1", match_id)
-            for p in players:
-                steam_id = p.get("player_id", "")
-                if not steam_id or int(p.get("time_seconds") or 0) <= 0:
-                    continue
-                most_killed_ids = {
-                    name_to_id[name]: count
-                    for name, count in (p.get("most_killed") or {}).items()
-                    if name in name_to_id
-                }
-                death_by_ids = {
-                    name_to_id[name]: count
-                    for name, count in (p.get("death_by") or {}).items()
-                    if name in name_to_id
-                }
-                await db.insert_player_stats(conn, match_id, steam_id, p,
-                                              most_killed_ids, death_by_ids)
+        try:
+            async with pool.acquire() as conn:
+                async with conn.transaction():
+                    await conn.execute("DELETE FROM match_player_stats WHERE match_id = $1", match_id)
+                    for p in active_players:
+                        steam_id = p.get("player_id", "")
+                        most_killed_ids = {
+                            name_to_id[name]: count
+                            for name, count in (p.get("most_killed") or {}).items()
+                            if name in name_to_id
+                        }
+                        death_by_ids = {
+                            name_to_id[name]: count
+                            for name, count in (p.get("death_by") or {}).items()
+                            if name in name_to_id
+                        }
+                        await db.insert_player_stats(conn, match_id, steam_id, p,
+                                                     most_killed_ids, death_by_ids)
+                        if match_start:
+                            await db.upsert_player(conn, steam_id, p.get("player", ""), match_start)
+        except Exception as e:
+            log.error(f"  Error guardando partida {match_id}: {type(e).__name__}: {e}")
+            fallidas.append(match_id)
+            await asyncio.sleep(0.3)
+            continue
 
         actualizadas += 1
-        if actualizadas % 25 == 0 or actualizadas == total:
-            log.info(f"  Backfill: {actualizadas}/{total} partidas reprocesadas")
+        log.info(f"  [{i}/{total}] Partida {match_id}: {len(active_players)} jugadores")
         await asyncio.sleep(0.3)
 
-    log.info(f"=== BACKFILL completado: {actualizadas} partidas actualizadas ===")
+    log.info(
+        f"=== BACKFILL completado: {actualizadas} recuperada(s), "
+        f"{len(vacias)} sin jugadores en CRCON, {len(fallidas)} con error (de {total}) ==="
+    )
+    if vacias:
+        log.info(f"  Sin jugadores en CRCON (quedan como estaban): {', '.join(vacias)}")
     if fallidas:
-        log.warning(f"  {len(fallidas)} partida(s) pendientes: {fallidas}")
+        log.warning(f"  Con error (se pueden reintentar corriendo el backfill de nuevo): {', '.join(fallidas)}")
